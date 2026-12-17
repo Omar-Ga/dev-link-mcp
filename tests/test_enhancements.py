@@ -182,3 +182,27 @@ def test_diagnostics_fail_open_on_timeout_and_missing_binary(tmp_path: Path, mon
 
     monkeypatch.setattr(diagnostics.shutil, "which", lambda _name: None)
     assert diagnostics.check_file(tmp_path, target, "test.sh", "if true; then\n") == ""
+
+
+def test_build_instructions_browser_and_browser_act(tmp_path: Path, monkeypatch):
+    from types import SimpleNamespace
+
+    from dev_link_mcp import app as app_mod
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    cfg = Config(workspace=ws, state_dir=tmp_path / "state", sandbox=SandboxConfig(backend="none")).finalize()
+
+    monkeypatch.setattr(app_mod.shutil, "which", lambda name: "/usr/bin/browser-act" if name == "browser-act" else None)
+    text_off = app_mod.build_instructions(cfg, SimpleNamespace(tools={"files": [], "shell": []}), "none")
+    assert "ask the user to enable --profile web" in text_off
+    assert "browser-act --help" in text_off
+
+    text_on = app_mod.build_instructions(cfg, SimpleNamespace(tools={"files": [], "shell": [], "browser": []}), "none")
+    assert "programmatic/dev QA" in text_on
+    assert "enable --profile web" not in text_on
+    assert "browser-act --help" in text_on
+
+    monkeypatch.setattr(app_mod.shutil, "which", lambda _name: None)
+    text_no_cli = app_mod.build_instructions(cfg, SimpleNamespace(tools={"files": [], "shell": []}), "none")
+    assert "browser-act" not in text_no_cli

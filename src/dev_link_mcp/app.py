@@ -8,6 +8,7 @@ import hmac
 import json
 import logging
 import os
+import shutil
 import sys
 from collections.abc import Callable
 from pathlib import Path
@@ -51,7 +52,16 @@ def build_instructions(config: Config, toolset: Toolset, sandbox_name: str) -> s
     if "code" in groups:
         lines.append("- Use code_outline, find_symbol, and find_references for fast code navigation.")
     if "browser" in groups:
-        lines.append("- Use browser_* tools for headless Chromium QA (ARIA refs @e1/@e2 and browser_act batching).")
+        lines.append("- Use browser_* tools for programmatic/dev QA (ARIA refs @e1/@e2 and browser_act batching).")
+    else:
+        lines.append(
+            "- Browser tools are currently off; for programmatic web/UI testing, ask the user to enable --profile web."
+        )
+    if sandbox_name == "none" and shutil.which("browser-act"):
+        lines.append(
+            "- For logged-in browser profiles, use browser-act via run_command "
+            "(start with 'browser-act --help'; never touch active *-gemini sessions)."
+        )
     if sandbox_name == "none":
         file_note = "File tools are confined to the workspace." if config.sandbox.confine_files else "File tools are unconfined."
         lines.append(f"- Commands run directly on the host (with memory/PID guardrails if configured). {file_note}")
