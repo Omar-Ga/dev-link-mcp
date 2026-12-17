@@ -20,6 +20,7 @@ import functools
 import itertools
 import json
 import logging
+import re
 import socket
 import time
 from collections import deque
@@ -35,7 +36,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from dev_link_mcp.runtime import Runtime
 from dev_link_mcp.tools.base import ToolGroup
-from dev_link_mcp.tools.common import OPEN_WORLD, READ_ONLY, WRITE, clip
+from dev_link_mcp.tools.common import DESTRUCTIVE, OPEN_WORLD, READ_ONLY, WRITE, clip
 
 if TYPE_CHECKING:
     from playwright.async_api import Browser, BrowserContext, Page, Playwright, Request, Response, ViewportSize
@@ -101,6 +102,7 @@ class _PageState:
     console_cleared: int = 0
     # Opened by the page's own script (target=_blank, window.open) rather than browser_open.
     popup: bool = False
+    refs: dict[str, tuple[str, str]] = field(default_factory=dict)
 
     def next_seq(self) -> int:
         return next(self.seq)
@@ -676,6 +678,90 @@ class BrowserSettings(BaseModel):
     )
 
 
+_INTERACTIVE_ROLES = frozenset(
+    {
+        "button",
+        "link",
+        "textbox",
+        "combobox",
+        "checkbox",
+        "radio",
+        "switch",
+        "tab",
+        "menuitem",
+        "option",
+        "searchbox",
+        "spinbutton",
+        "slider",
+    }
+)
+_ARIA_LINE_RE = re.compile(r'^(\s*-\s+)([a-z]+)(?:\s+"([^"]*)")?(.*)$')
+
+
+def _resolve_locator(state: _PageState, selector: str):
+    if selector.startswith("@e") and selector in state.refs:
+        role, name = state.refs[selector]
+        if name:
+            return state.page.get_by_role(role, name=name).first
+        return state.page.get_by_role(role).first
+    return state.page.locator(selector).first
+
+
+def _annotate_aria_snapshot(raw_aria: str) -> tuple[str, dict[str, tuple[str, str]]]:
+    refs: dict[str, tuple[str, str]] = {}
+    out_lines: list[str] = []
+    idx = 0
+    for line in raw_aria.splitlines():
+        m = _ARIA_LINE_RE.match(line)
+        if m and m.group(2) in _INTERACTIVE_ROLES and idx < 200:
+            idx += 1
+            ref = f"@e{idx}"
+            role = m.group(2)
+            name = m.group(3) or ""
+            refs[ref] = (role, name)
+            out_lines.append(f"{line} [{ref}]")
+        else:
+            out_lines.append(line)
+    return "\n".join(out_lines), refs
+
+
+def _process_screenshot(raw_bytes: bytes, fmt: str, quality: int, max_width: int) -> tuple[bytes, str, str]:
+    """Return (bytes, mime_type, extension), downscaling/converting via Pillow if available."""
+    mime_map = {"jpeg": "image/jpeg", "webp": "image/webp", "png": "image/png"}
+    ext_map = {"jpeg": ".jpg", "webp": ".webp", "png": ".png"}
+    try:
+        import io
+        from PIL import Image  # type: ignore[import-not-found]
+
+        with Image.open(io.BytesIO(raw_bytes)) as img:
+            if max_width > 0 and img.width > max_width:
+                new_h = max(1, int(img.height * (max_width / img.width)))
+                img = img.resize((max_width, new_h))
+            buf = io.BytesIO()
+            if fmt == "jpeg":
+                img.convert("RGB").save(buf, format="JPEG", quality=quality, optimize=True)
+            elif fmt == "webp":
+                img.save(buf, format="WEBP", quality=quality)
+            else:
+                img.save(buf, format="PNG", optimize=True)
+            return buf.getvalue(), mime_map[fmt], ext_map[fmt]
+    except Exception:
+        # Fallback: Playwright captured jpeg or png directly
+        actual = "jpeg" if fmt == "jpeg" else "png"
+        return raw_bytes, mime_map[actual], ext_map[actual]
+
+
+class BrowserStep(BaseModel):
+    action: Literal["click", "type", "select", "press", "wait", "navigate", "snapshot", "screenshot"]
+    selector: str | None = Field(default=None, description="CSS/Playwright selector or @eN ref from browser_snapshot.")
+    text: str | None = Field(default=None, description="Text for 'type' or 'wait'.")
+    value: str | None = Field(default=None, description="Option value/label for 'select'.")
+    key: str | None = Field(default=None, description="Key/chord for 'press'.")
+    url: str | None = Field(default=None, description="URL for 'navigate'.")
+    submit: bool = Field(default=False, description="Press Enter after 'type'.")
+    timeout_s: float | None = Field(default=None, gt=0)
+
+
 def _register(mcp: MCPServer, rt: Runtime, settings: BrowserSettings, host: _BrowserHost) -> None:
     max_pages = settings.max_pages
     default_timeout_s = settings.default_timeout_s
@@ -775,7 +861,7 @@ def _register(mcp: MCPServer, rt: Runtime, settings: BrowserSettings, host: _Bro
         state = host.get(page_id)
         mark = state.last_seq()
         try:
-            await state.page.locator(selector).first.click(timeout=_timeout_ms(rt, timeout_s))
+            await _resolve_locator(state, selector).click(timeout=_timeout_ms(rt, timeout_s))
         except Exception as exc:
             raise _playwright_error(f"click on {selector!r}", exc) from exc
         return await _page_summary(host, state, mark)
@@ -794,7 +880,7 @@ def _register(mcp: MCPServer, rt: Runtime, settings: BrowserSettings, host: _Bro
         individual keys or shortcuts."""
         state = host.get(page_id)
         mark = state.last_seq()
-        locator = state.page.locator(selector).first
+        locator = _resolve_locator(state, selector)
         try:
             await locator.fill(text, timeout=_timeout_ms(rt, timeout_s))
             if submit:
@@ -822,7 +908,7 @@ def _register(mcp: MCPServer, rt: Runtime, settings: BrowserSettings, host: _Bro
         mark = state.last_seq()
         try:
             if selector:
-                await state.page.locator(selector).first.press(key, timeout=_timeout_ms(rt, timeout_s))
+                await _resolve_locator(state, selector).press(key, timeout=_timeout_ms(rt, timeout_s))
             else:
                 await state.page.keyboard.press(key)
         except Exception as exc:
@@ -841,7 +927,7 @@ def _register(mcp: MCPServer, rt: Runtime, settings: BrowserSettings, host: _Bro
         state = host.get(page_id)
         mark = state.last_seq()
         try:
-            selected = await state.page.locator(selector).first.select_option(value, timeout=_timeout_ms(rt, timeout_s))
+            selected = await _resolve_locator(state, selector).select_option(value, timeout=_timeout_ms(rt, timeout_s))
         except Exception as exc:
             raise _playwright_error(f"selecting {value!r} in {selector!r}", exc) from exc
         return await _page_summary(host, state, mark, selected=selected)
@@ -879,7 +965,7 @@ def _register(mcp: MCPServer, rt: Runtime, settings: BrowserSettings, host: _Bro
         started = time.monotonic()
         try:
             if selector:
-                await state.page.locator(selector).first.wait_for(state="visible", timeout=timeout)
+                await _resolve_locator(state, selector).wait_for(state="visible", timeout=timeout)
             elif text:
                 await state.page.get_by_text(text).first.wait_for(state="visible", timeout=timeout)
             elif url_pattern:
@@ -901,13 +987,15 @@ def _register(mcp: MCPServer, rt: Runtime, settings: BrowserSettings, host: _Bro
         full_page: Annotated[
             bool, Field(description="Capture the whole scrollable page, not just the viewport.")
         ] = False,
-        name: Annotated[str, Field(description="File name stem for the saved PNG.")] = "screenshot",
+        name: Annotated[str, Field(description="File name stem for the saved screenshot.")] = "screenshot",
         width: Annotated[int, Field(ge=200, le=7680, description="Viewport width when url is used.")] = 1280,
         height: Annotated[int, Field(ge=200, le=4320, description="Viewport height when url is used.")] = 800,
+        format: Annotated[Literal["jpeg", "webp", "png"], Field(description="Image format (default jpeg).")] = "jpeg",
+        quality: Annotated[int, Field(ge=10, le=100, description="JPEG/WebP quality (10-100).")] = 80,
+        max_width: Annotated[int, Field(ge=200, le=7680, description="Max width in px (0 keeps native).")] = 1280,
         timeout_s: TimeoutS = default_timeout_s,
     ) -> list[types.ImageContent | types.TextContent]:
-        """Take a PNG screenshot of an open page or of a URL. The image is returned inline and saved
-        under .dev-link/artifacts (git-ignored); the text part gives the saved workspace-relative path."""
+        """Take a compressed screenshot of an open page or URL. Returned inline and saved under .dev-link/artifacts."""
         if (page_id is None) == (url is None):
             raise ToolError("give exactly one of page_id or url")
         if full_page and selector:
@@ -920,40 +1008,133 @@ def _register(mcp: MCPServer, rt: Runtime, settings: BrowserSettings, host: _Bro
             state = temp
         else:
             state = host.get(page_id or "")
+        pw_type = "jpeg" if format == "jpeg" else "png"
+        pw_kwargs: dict[str, Any] = {"timeout": timeout, "type": pw_type}
+        if pw_type == "jpeg":
+            pw_kwargs["quality"] = quality
         try:
             if temp is not None and url != "about:blank":
                 await _goto(rt, temp, url or "", "load", timeout_s)
             try:
                 if selector:
-                    png = await state.page.locator(selector).first.screenshot(timeout=timeout)
+                    raw_img = await _resolve_locator(state, selector).screenshot(**pw_kwargs)
                 else:
-                    png = await state.page.screenshot(full_page=full_page, timeout=timeout)
+                    raw_img = await state.page.screenshot(full_page=full_page, **pw_kwargs)
             except Exception as exc:
                 raise _playwright_error("screenshot", exc) from exc
             page_url = state.page.url
         finally:
             if temp is not None:
                 await asyncio.shield(host.close_page(temp))
-        path = rt.workspace.artifact_path(name, ".png")
-        await asyncio.to_thread(rt.workspace.write_file, path, png)
+        img_bytes, mime, ext = await asyncio.to_thread(_process_screenshot, raw_img, format, quality, max_width)
+        path = rt.workspace.artifact_path(name, ext)
+        await asyncio.to_thread(rt.workspace.write_file, path, img_bytes)
         where = f"page {state.id}" if temp is None else page_url
-        line = f"screenshot of {where} saved to {rt.workspace.rel(path)} ({len(png)} bytes)"
-        if len(png) > MAX_INLINE_IMAGE_BYTES:
+        line = f"screenshot of {where} saved to {rt.workspace.rel(path)} ({len(img_bytes)} bytes)"
+        if len(img_bytes) > MAX_INLINE_IMAGE_BYTES:
             return [types.TextContent(type="text", text=f"{line}; too large to return inline, open the file instead")]
-        image = types.ImageContent(type="image", data=base64.b64encode(png).decode(), mime_type="image/png")
+        image = types.ImageContent(type="image", data=base64.b64encode(img_bytes).decode(), mime_type=mime)
         return [image, types.TextContent(type="text", text=line)]
 
     @mcp.tool(annotations=READ_ONLY)
     @host.tracked
     async def browser_snapshot(page_id: PageId) -> str:
-        """Readable outline of the page for deciding what to do next: title, URL, visible form fields,
-        buttons and links each with a selector usable in browser_click/browser_type, then the visible
-        text (clipped). Password values are never included."""
+        """ARIA accessibility outline of the page with stable @e1, @e2 refs usable in
+        browser_click, browser_type, browser_select, browser_press, browser_wait, and browser_act."""
         state = host.get(page_id)
-        data = await _bounded(rt, "snapshot", state.page.evaluate(_SNAPSHOT_JS, SNAPSHOT_MAX_ITEMS), default_timeout_s)
-        return _format_snapshot(state, await _title(state.page), data, limit)
+        try:
+            raw_aria = await _bounded(rt, "snapshot", state.page.locator("body").aria_snapshot(), default_timeout_s)
+            annotated, refs = _annotate_aria_snapshot(raw_aria)
+            state.refs = refs
+            title = await _title(state.page)
+            header = f"page {state.id}: {title} ({state.page.url})\nrefs={len(refs)}"
+            return clip(f"{header}\n{annotated}", limit)
+        except Exception:
+            data = await _bounded(rt, "snapshot", state.page.evaluate(_SNAPSHOT_JS, SNAPSHOT_MAX_ITEMS), default_timeout_s)
+            return _format_snapshot(state, await _title(state.page), data, limit)
 
-    @mcp.tool(annotations=READ_ONLY)
+    @mcp.tool(annotations=OPEN_WORLD)
+    @host.tracked
+    async def browser_act(
+        page_id: PageId,
+        steps: Annotated[list[BrowserStep], Field(min_length=1, max_length=20, description="Steps to run in order.")],
+    ) -> list[types.ImageContent | types.TextContent]:
+        """Execute a batch of browser actions (click, type, select, press, wait, navigate, snapshot,
+        screenshot) in one call. Stops on first error with step index and current URL."""
+        state = host.get(page_id)
+        mark = state.last_seq()
+        logs: list[str] = []
+        outputs: list[types.ImageContent | types.TextContent] = []
+        for idx, step in enumerate(steps, 1):
+            t_ms = _timeout_ms(rt, step.timeout_s or default_timeout_s)
+            try:
+                if step.action == "click":
+                    if not step.selector:
+                        raise ToolError("selector is required for click")
+                    await _resolve_locator(state, step.selector).click(timeout=t_ms)
+                    logs.append(f"{idx}. click {step.selector}")
+                elif step.action == "type":
+                    if not step.selector or step.text is None:
+                        raise ToolError("selector and text are required for type")
+                    loc = _resolve_locator(state, step.selector)
+                    await loc.fill(step.text, timeout=t_ms)
+                    if step.submit:
+                        await loc.press("Enter", timeout=t_ms)
+                    logs.append(f"{idx}. type {step.selector}")
+                elif step.action == "select":
+                    if not step.selector or step.value is None:
+                        raise ToolError("selector and value are required for select")
+                    await _resolve_locator(state, step.selector).select_option(step.value, timeout=t_ms)
+                    logs.append(f"{idx}. select {step.selector}={step.value}")
+                elif step.action == "press":
+                    if not step.key:
+                        raise ToolError("key is required for press")
+                    if step.selector:
+                        await _resolve_locator(state, step.selector).press(step.key, timeout=t_ms)
+                    else:
+                        await state.page.keyboard.press(step.key)
+                    logs.append(f"{idx}. press {step.key}")
+                elif step.action == "wait":
+                    if step.selector:
+                        await _resolve_locator(state, step.selector).wait_for(state="visible", timeout=t_ms)
+                    elif step.text:
+                        await state.page.get_by_text(step.text).first.wait_for(state="visible", timeout=t_ms)
+                    elif step.url:
+                        await state.page.wait_for_url(step.url, timeout=t_ms)
+                    else:
+                        await state.page.wait_for_load_state("load", timeout=t_ms)
+                    logs.append(f"{idx}. wait")
+                elif step.action == "navigate":
+                    if not step.url:
+                        raise ToolError("url is required for navigate")
+                    target_url = _check_url(rt, step.url)
+                    await _goto(rt, state, target_url, "load", step.timeout_s or default_timeout_s)
+                    logs.append(f"{idx}. navigate {target_url}")
+                elif step.action == "snapshot":
+                    raw_aria = await _bounded(rt, "snapshot", state.page.locator("body").aria_snapshot(), default_timeout_s)
+                    annotated, refs = _annotate_aria_snapshot(raw_aria)
+                    state.refs = refs
+                    logs.append(f"{idx}. snapshot ({len(refs)} refs):\n{clip(annotated, 8000)}")
+                elif step.action == "screenshot":
+                    raw_img = await state.page.screenshot(type="jpeg", quality=80, timeout=t_ms)
+                    img_bytes, mime, ext = await asyncio.to_thread(_process_screenshot, raw_img, "jpeg", 80, 1280)
+                    path = rt.workspace.artifact_path(f"act-{idx}", ext)
+                    await asyncio.to_thread(rt.workspace.write_file, path, img_bytes)
+                    logs.append(f"{idx}. screenshot -> {rt.workspace.rel(path)} ({len(img_bytes)} B)")
+                    if len(img_bytes) <= MAX_INLINE_IMAGE_BYTES:
+                        outputs.append(types.ImageContent(type="image", data=base64.b64encode(img_bytes).decode(), mime_type=mime))
+            except Exception as exc:
+                err_msg = str(exc) if isinstance(exc, ToolError) else str(_playwright_error(f"step {idx} ({step.action})", exc))
+                raise ToolError(f"browser_act failed at step {idx} ({step.action}) on {state.page.url}: {err_msg}") from exc
+        summary = await _page_summary(host, state, mark)
+        text_block = types.TextContent(
+            type="text",
+            text=f"url={summary['url']} title={summary['title']} errors={len(summary.get('console_errors', []))}\n"
+            + "\n".join(logs),
+        )
+        return [*outputs, text_block]
+
+    @mcp.tool(annotations=WRITE)
     @host.tracked
     async def browser_console(
         page_id: PageId,
@@ -1059,7 +1240,7 @@ def _register(mcp: MCPServer, rt: Runtime, settings: BrowserSettings, host: _Bro
             )
         return {"pages": pages, "max_pages": max_pages}
 
-    @mcp.tool(annotations=WRITE)
+    @mcp.tool(annotations=DESTRUCTIVE)
     @host.tracked
     async def browser_close(page_id: PageId) -> str:
         """Close a page and discard its recorded logs. Closing a page from browser_open also discards its

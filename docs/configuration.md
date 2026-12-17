@@ -79,6 +79,8 @@ Network address and authentication.
 | `server.token` | string | `""` | Fixed token for `path-token` and `bearer` auth. Empty means a new random token on every start. At least 16 characters, using only letters, digits, `-`, `_`, `.` and `~`. |
 | `server.public_url` | string | `""` | Public base URL when the server sits behind a tunnel or proxy (e.g. `https://x.trycloudflare.com`). Its hostname is accepted automatically and the banner prints public URLs. Not allowed with auth `none`. |
 | `server.allowed_hosts` | list of strings | `[]` | Extra Host header values to accept, e.g. a tunnel hostname. Exact match, or `host:*` for any port. Not allowed with auth `none`. |
+| `server.stateless_http` | boolean | `true` | Run Streamable HTTP in stateless mode so client requests do not fail after server swaps or restarts. |
+| `server.json_response` | boolean | `true` | Return compact application/json responses for unary MCP calls instead of wrapping in SSE. |
 
 ## `tunnel`
 
@@ -96,7 +98,8 @@ Isolation of agent commands.
 | --- | --- | --- | --- |
 | `sandbox.backend` | one of `auto`, `bubblewrap`, `none` | `"auto"` | How agent commands are isolated. `bubblewrap` confines them to the workspace (Linux only); `none` runs them with full access to your machine, like a coding agent run directly. `auto` uses bubblewrap and refuses to start when it cannot run here (not Linux, `bwrap` missing, or user namespaces blocked); it never falls back to `none`. |
 | `sandbox.network` | boolean | `true` | Allow network access inside the sandbox. |
-| `sandbox.ro_paths` | list of strings | `["~/.nvm", "~/.local/bin", "~/.local/share/uv/python", "~/.sdkman", "~/.cargo/bin", "~/.rustup", "~/go", "~/.pyenv", "~/.bun", "~/.deno"]` | Host paths mounted read-only inside the sandbox in addition to the system folders. Missing paths are skipped, so one config works across machines. None may lie inside the workspace or a `rw_paths` entry, where the agent could swap it for a symlink. |
+| `sandbox.confine_files` | boolean | `true` | Keep file, search and code tools confined to the workspace even when sandbox.backend is 'none'. |
+| `sandbox.ro_paths` | list of strings | `["~/.nvm", "~/.local/bin", "~/.local/share/mise", "~/.local/share/uv/python", "~/.sdkman", "~/.cargo/bin", "~/.rustup", "~/go", "~/.pyenv", "~/.bun", "~/.deno"]` | Host paths mounted read-only inside the sandbox in addition to the system folders. Missing paths are skipped, so one config works across machines. None may lie inside the workspace or a `rw_paths` entry, where the agent could swap it for a symlink. |
 | `sandbox.rw_paths` | list of strings | `[]` | Host paths mounted read-write. Anything here is reachable by the agent. None may lie inside the workspace or another entry. |
 | `sandbox.env_passthrough` | list of strings | `["LANG", "LC_ALL", "TZ", "JAVA_HOME", "MAVEN_HOME", "GOPATH", "NVM_DIR"]` | Host environment variables copied into the sandbox. Everything else is dropped so server secrets do not leak into agent commands. |
 | `sandbox.env` | mapping of string to string | `{}` | Extra environment variables for agent commands. Values must be strings: quote numbers in YAML. |
@@ -133,6 +136,7 @@ Which tool groups are registered.
 | `tools.enabled` | list of strings | `[]` | Groups to turn on that are off by default: the opt-in group `docker` and installed plugins. |
 | `tools.disabled` | list of strings | `[]` | Tool groups to turn off, e.g. `http` or `browser`. |
 | `tools.disabled_tools` | list of strings | `[]` | Single tools to remove, e.g. `run_command`. Names of tools in a group that is turned off or not installed are ignored, so one list works across machines. |
+| `tools.compact_output` | boolean | `false` | Strip untyped dict output schemas so results are not serialized twice as structuredContent. |
 
 ## Tool groups
 

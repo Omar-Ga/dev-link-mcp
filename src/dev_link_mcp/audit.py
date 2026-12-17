@@ -222,9 +222,11 @@ class AuditStore:
         if text is None:
             return None, None
         text = self.redact(text)
-        size = len(text.encode("utf-8", errors="replace"))
+        raw = text.encode("utf-8", errors="replace")
+        size = len(raw)
         if size > self._result_bytes:
-            text = text[: self._result_bytes] + f"\n\n... [clipped in audit log, {size} bytes total]"
+            clipped = raw[: self._result_bytes].decode("utf-8", errors="ignore")
+            text = clipped + f"\n\n... [clipped in audit log, {size} bytes total]"
         return text, size
 
     def start(
@@ -518,9 +520,7 @@ class AuditStore:
                     try:
                         # Lines finished since the copy started; they are new, so all are kept.
                         shutil.copyfileobj(src, dst)
-                        # On disk before the rename, so a crash cannot swap in a short file.
                         dst.flush()
-                        os.fsync(dst.fileno())
                         os.replace(tmp, self.jsonl_path)
                     finally:
                         self._jsonl = self.jsonl_path.open("a", encoding="utf-8")

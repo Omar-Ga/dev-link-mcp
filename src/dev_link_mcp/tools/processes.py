@@ -6,6 +6,7 @@ import asyncio
 import codecs
 import re
 from pathlib import Path
+import asyncio
 from typing import Annotated, Any
 
 from mcp.server.mcpserver import Context, MCPServer
@@ -206,11 +207,13 @@ def _register(mcp: MCPServer, rt: Runtime) -> None:
         """Read a background process's combined stdout and stderr, with next_offset for the next
         call. Each call returns at most the output cap and says when more remains."""
         if tail_lines is not None:
-            text, next_offset = rt.processes.read_log(id, tail_lines=tail_lines, max_bytes=limits.max_output_bytes)
+            text, next_offset = await asyncio.to_thread(
+                rt.processes.read_log, id, tail_lines=tail_lines, max_bytes=limits.max_output_bytes
+            )
             text = clip(text, limits.max_output_bytes)
             more = False
         else:
-            text, next_offset, more = output_since(id, offset)
+            text, next_offset, more = await asyncio.to_thread(output_since, id, offset)
         header = f"{status_line(id)}\nnext_offset={next_offset}"
         if more:
             header += " (more output available; call again with offset=next_offset)"
@@ -236,7 +239,7 @@ def _register(mcp: MCPServer, rt: Runtime) -> None:
         """Stop a background process and everything it started: SIGTERM, then SIGKILL after 5s.
         Returns the exit code and the last 20 lines of output. Safe to call on an exited process."""
         code = await rt.processes.stop(id)
-        tail, _ = rt.processes.read_log(id, tail_lines=20)
+        tail, _ = await asyncio.to_thread(rt.processes.read_log, id, tail_lines=20)
         return f"{status_line(id)}\nexit_code={code}\n--- last output ---\n{tail or '(no output)'}"
 
     @mcp.tool(annotations=READ_ONLY)

@@ -157,12 +157,19 @@ def _outline(source: str, language: str) -> list[_Item]:
     return items
 
 
-def _format_outline(items: list[_Item], depth: int = 0) -> list[str]:
+def _format_outline(items: list[_Item], lines_src: list[str] | None = None, depth: int = 0) -> list[str]:
     lines: list[str] = []
     for item in items:
         span = f"L{item.start}" if item.start == item.end else f"L{item.start}-{item.end}"
-        lines.append(f"{'  ' * depth}{item.kind} {item.name}  {span}")
-        lines.extend(_format_outline(item.children, depth + 1))
+        sig = ""
+        if lines_src and 1 <= item.start <= len(lines_src):
+            raw_sig = lines_src[item.start - 1].strip()
+            if len(raw_sig) > 100:
+                raw_sig = raw_sig[:97] + "..."
+            if raw_sig and raw_sig != item.name:
+                sig = f"  | {raw_sig}"
+        lines.append(f"{'  ' * depth}{item.kind} {item.name}  {span}{sig}")
+        lines.extend(_format_outline(item.children, lines_src, depth + 1))
     return lines
 
 
@@ -194,6 +201,22 @@ def _register(mcp: MCPServer, rt: Runtime) -> None:
     import tree_sitter_language_pack as tslp
 
     limits = rt.config.limits
+    outline_cache: dict[tuple[str, int, int], tuple[list[_Item], str, str]] = {}
+
+    def cached_outline(target: Path) -> tuple[list[_Item], str, str | None]:
+        st = target.stat()
+        key = (str(target), st.st_mtime_ns, st.st_size)
+        if key in outline_cache:
+            items, source, language = outline_cache[key]
+            return items, source, language
+        source, language = read_source(target)
+        if language is None:
+            return [], source, None
+        items = _outline(source, language)
+        if len(outline_cache) > 512:
+            outline_cache.pop(next(iter(outline_cache)))
+        outline_cache[key] = (items, source, language)
+        return items, source, language
 
     def read_source(target: Path) -> tuple[str, str | None]:
         """Text and language of a workspace file. Raises ToolError for binary or oversized files."""
@@ -254,6 +277,7 @@ def _register(mcp: MCPServer, rt: Runtime) -> None:
     @mcp.tool(annotations=READ_ONLY)
     async def code_outline(
         path: Annotated[str, Field(description="Source file, relative to the workspace root")],
+        signatures: Annotated[bool, Field(description="Include declaration first-line signature previews.")] = False,
     ) -> str:
         """List the classes, functions, methods, interfaces, structs, enums and types declared in one
         source file, nested by containment, with 1-based line ranges (`L12-40`). Parsed with
@@ -261,19 +285,19 @@ def _register(mcp: MCPServer, rt: Runtime) -> None:
         target = rt.workspace.resolve(path, must_exist=True)
         if not target.is_file():
             raise ToolError(f"{rt.workspace.rel(target)} is not a file")
-        source, language = await asyncio.to_thread(read_source, target)
+        try:
+            items, source, language = await asyncio.to_thread(cached_outline, target)
+        except tslp.Error as exc:
+            raise ToolError(f"no parser available ({exc}); use read_file or grep instead") from exc
         rel = rt.workspace.rel(target)
         if language is None:
             return f"{rel}: language not recognized, so no outline is available. Use read_file or grep instead."
-        try:
-            items = await asyncio.to_thread(_outline, source, language)
-        except tslp.Error as exc:
-            raise ToolError(f"no {language} parser available ({exc}); use read_file or grep instead") from exc
         total = source.count("\n") + (0 if source.endswith("\n") or not source else 1)
         header = f"{rel} ({language}, {total} lines)"
         if not items:
             return f"{header}\n(no declarations found)"
-        return clip("\n".join([header, *_format_outline(items)]), limits.max_output_bytes)
+        src_lines = source.splitlines() if signatures else None
+        return clip("\n".join([header, *_format_outline(items, src_lines)]), limits.max_output_bytes)
 
     @mcp.tool(annotations=READ_ONLY)
     async def find_symbol(
@@ -307,17 +331,14 @@ def _register(mcp: MCPServer, rt: Runtime) -> None:
             failed: set[str] = set()
             for file in candidates:
                 try:
-                    source, language = read_source(file)
+                    items, _, language = cached_outline(file)
                 except (ToolError, OSError):
                     unparsed += 1
                     continue
-                if language is None or language in failed:
+                except tslp.Error:
                     unparsed += 1
                     continue
-                try:
-                    items = _outline(source, language)
-                except tslp.Error:
-                    failed.add(language)
+                if language is None:
                     unparsed += 1
                     continue
                 for item, parent in _walk(items):

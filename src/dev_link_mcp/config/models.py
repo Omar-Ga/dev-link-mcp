@@ -71,6 +71,14 @@ class ServerConfig(Section):
         description="Extra Host header values to accept, e.g. a tunnel hostname. Exact match, or `host:*` for "
         "any port. Not allowed with auth `none`.",
     )
+    stateless_http: bool = Field(
+        default=True,
+        description="Run Streamable HTTP in stateless mode so client requests do not fail after server swaps or restarts.",
+    )
+    json_response: bool = Field(
+        default=True,
+        description="Return compact application/json responses for unary MCP calls instead of wrapping in SSE.",
+    )
 
     @model_validator(mode="after")
     def _check_auth_none(self) -> ServerConfig:
@@ -120,10 +128,15 @@ class SandboxConfig(Section):
         "blocked); it never falls back to `none`.",
     )
     network: bool = Field(default=True, description="Allow network access inside the sandbox.")
+    confine_files: bool = Field(
+        default=True,
+        description="Keep file, search and code tools confined to the workspace even when sandbox.backend is 'none'.",
+    )
     ro_paths: list[str] = Field(
         default_factory=lambda: [
             "~/.nvm",
             "~/.local/bin",
+            "~/.local/share/mise",
             "~/.local/share/uv/python",
             "~/.sdkman",
             "~/.cargo/bin",
@@ -213,6 +226,10 @@ class ToolsConfig(Section):
         default_factory=list,
         description="Single tools to remove, e.g. `run_command`. Names of tools in a group that is turned off "
         "or not installed are ignored, so one list works across machines.",
+    )
+    compact_output: bool = Field(
+        default=False,
+        description="Strip untyped dict output schemas so results are not serialized twice as structuredContent.",
     )
 
 

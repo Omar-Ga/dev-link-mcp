@@ -292,7 +292,7 @@ def _register(mcp: MCPServer, rt: Runtime) -> None:
             checkpoints.append({"id": short, "date": date, "message": _printable(subject)})
         return {"checkpoints": checkpoints}
 
-    @mcp.tool(annotations=READ_ONLY)
+    @mcp.tool(annotations=WRITE)
     async def checkpoint_diff(
         id: Annotated[str, Field(description="Checkpoint id from checkpoint_list")],
         path: Annotated[str | None, Field(description="Limit the diff to this file or directory")] = None,

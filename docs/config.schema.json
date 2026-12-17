@@ -113,6 +113,12 @@
           "title": "Network",
           "type": "boolean"
         },
+        "confine_files": {
+          "default": true,
+          "description": "Keep file, search and code tools confined to the workspace even when sandbox.backend is 'none'.",
+          "title": "Confine Files",
+          "type": "boolean"
+        },
         "ro_paths": {
           "description": "Host paths mounted read-only inside the sandbox in addition to the system folders. Missing paths are skipped, so one config works across machines. None may lie inside the workspace or a `rw_paths` entry, where the agent could swap it for a symlink.",
           "items": {
@@ -123,6 +129,7 @@
           "default": [
             "~/.nvm",
             "~/.local/bin",
+            "~/.local/share/mise",
             "~/.local/share/uv/python",
             "~/.sdkman",
             "~/.cargo/bin",
@@ -220,6 +227,18 @@
           "title": "Allowed Hosts",
           "type": "array",
           "default": []
+        },
+        "stateless_http": {
+          "default": true,
+          "description": "Run Streamable HTTP in stateless mode so client requests do not fail after server swaps or restarts.",
+          "title": "Stateless Http",
+          "type": "boolean"
+        },
+        "json_response": {
+          "default": true,
+          "description": "Return compact application/json responses for unary MCP calls instead of wrapping in SSE.",
+          "title": "Json Response",
+          "type": "boolean"
         }
       },
       "title": "ServerConfig",
@@ -254,6 +273,12 @@
           "title": "Disabled Tools",
           "type": "array",
           "default": []
+        },
+        "compact_output": {
+          "default": false,
+          "description": "Strip untyped dict output schemas so results are not serialized twice as structuredContent.",
+          "title": "Compact Output",
+          "type": "boolean"
         }
       },
       "title": "ToolsConfig",

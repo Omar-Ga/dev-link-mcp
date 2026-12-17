@@ -61,7 +61,7 @@ class Runtime:
         processes = ProcessManager(sandbox, audit, config.state_dir, config.limits.max_processes)
         return cls(
             config=config,
-            workspace=Workspace(config.workspace, confined=config.sandbox.enabled),
+            workspace=Workspace(config.workspace, confined=config.sandbox.enabled or config.sandbox.confine_files),
             sandbox=sandbox,
             audit=audit,
             processes=processes,

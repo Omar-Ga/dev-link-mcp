@@ -33,28 +33,35 @@ from dev_link_mcp.web import add_dashboard_routes
 
 log = logging.getLogger(__name__)
 
-INSTRUCTIONS = """\
-dev-link-mcp is a development environment for one workspace folder. You may run any command
-and change anything in the workspace.
-
-- Call workspace_info first: it shows the sandbox mode, network access, limits and
-  installed toolchains.
-- Prefer the dedicated tools. Before reaching for the shell, check whether one of the
-  offered tools already does the job, and use it if so. The dedicated tools return
-  structured, compact results, check their input, and show up as clear, separate steps on
-  the user's dashboard. A shell command that does the same thing hides that detail.
-- Use run_command as the fallback, for work that no offered tool covers. The set of tools
-  depends on the server's configuration, so a tool you expect may be missing; in that case
-  the shell is the right choice.
-- Use start_process for servers, watchers and anything long-running, and process_output to
-  read their output. The browser_* tools load pages in Chromium and save screenshots under
-  .dev-link/artifacts.
-- Relative paths are resolved from the workspace root. Commands normally run in a bubblewrap
-  sandbox where the workspace is writable and the rest of the host is read-only or hidden.
-- Work on the current branch or in a git worktree, whichever suits the task.
-  checkpoint_create and checkpoint_restore give a cheap undo for risky changes.
-Every call is logged and shown to the user on a live dashboard.
-"""
+def build_instructions(config: Config, toolset: Toolset, sandbox_name: str) -> str:
+    """Build concise, accurate server instructions reflecting what is actually enabled."""
+    groups = set(toolset.tools.keys())
+    lines = [
+        "dev-link-mcp is a development environment for one workspace folder.",
+        "- Call workspace_info first: it returns workspace root, git status, project structure, and toolchains.",
+        "- Prefer dedicated tools (read_file, read_many_files, edit_file, grep, find_files) over shell commands.",
+    ]
+    if "terminal" in groups:
+        lines.append(
+            "- Use term_open/term_send for stateful shells, REPLs, SSH, or interactive CLIs; "
+            "use run_command for quick one-shot commands and start_process for background servers."
+        )
+    else:
+        lines.append("- Use run_command for one-shot commands and start_process for long-running servers/watchers.")
+    if "code" in groups:
+        lines.append("- Use code_outline, find_symbol, and find_references for fast code navigation.")
+    if "browser" in groups:
+        lines.append("- Use browser_* tools for headless Chromium QA (ARIA refs @e1/@e2 and browser_act batching).")
+    if sandbox_name == "none":
+        file_note = "File tools are confined to the workspace." if config.sandbox.confine_files else "File tools are unconfined."
+        lines.append(f"- Commands run directly on the host (with memory/PID guardrails if configured). {file_note}")
+    else:
+        lines.append(
+            f"- Commands run in a {sandbox_name} sandbox (workspace writable, host read-only/hidden). "
+            "Relative paths resolve from the workspace root."
+        )
+    lines.append("Every call is logged and shown on the live dashboard.")
+    return "\n".join(lines)
 
 
 class BearerAuth:
@@ -91,14 +98,15 @@ async def assemble(config: Config) -> tuple[MCPServer, Runtime, Toolset]:
     mcp: MCPServer = MCPServer(
         "dev-link-mcp",
         title="dev-link",
-        description="Sandboxed development environment for one workspace folder",
-        instructions=INSTRUCTIONS,
+        description="Development environment for one workspace folder",
+        instructions="",
         version=__version__,
         middleware=[AuditMiddleware(rt.audit)],
         log_level=config.log_level,
     )
     try:
         toolset = await register_groups(mcp, rt)
+        mcp._lowlevel_server.instructions = build_instructions(config, toolset, rt.sandbox.backend.name)
     except BaseException:
         rt.audit.close()
         raise
@@ -134,7 +142,11 @@ async def build(config: Config) -> tuple[Starlette, Runtime, Toolset]:
             ],
         )
     app: Starlette = mcp.streamable_http_app(
-        streamable_http_path=config.mcp_path, transport_security=security, host=config.server.host
+        streamable_http_path=config.mcp_path,
+        json_response=config.server.json_response,
+        stateless_http=config.server.stateless_http,
+        transport_security=security,
+        host=config.server.host,
     )
     if config.server.auth == "bearer":
         app.add_middleware(BearerAuth, token=config.server.token, mcp_path=config.mcp_path)

@@ -413,18 +413,27 @@ class ProcessManager:
             raise ToolError(f"invalid pattern {pattern!r}: {exc}") from exc
         deadline = time.monotonic() + timeout_s
         port_seen = False
+        scan_offset = 0
+        carry = ""
         while time.monotonic() < deadline:
             if regex:
-                text, _ = self.read_log(process_id, tail_lines=500, max_bytes=500_000)
-                # The pattern comes from the agent and may backtrack for hours; see patterns.py.
-                remaining = max(deadline - time.monotonic(), _MIN_SEARCH_S)
-                match = await patterns.search(regex, text, timeout_s=remaining)
-                if match is not None:
-                    return f"log matched {pattern!r}: {match[:200]}"
-            # An exited process cannot own the port; whatever answers there is another program.
-            # A process that is about to fail may still be alive on the first sighting, so the
-            # port must be open on two polls in a row with the process running both times.
-            if port and managed.running and _port_open(port):
+                def _read_new() -> tuple[str, int]:
+                    with managed.log_path.open("rb") as fh:
+                        fh.seek(scan_offset)
+                        chunk = fh.read(500_000)
+                        return chunk.decode("utf-8", errors="replace"), fh.tell()
+
+                chunk_text, new_off = await asyncio.to_thread(_read_new)
+                if new_off > scan_offset:
+                    scan_offset = new_off
+                    window = carry + chunk_text
+                    remaining = max(deadline - time.monotonic(), _MIN_SEARCH_S)
+                    match = await patterns.search(regex, window, timeout_s=remaining)
+                    if match is not None:
+                        return f"log matched {pattern!r}: {match[:200]}"
+                    # Keep last 2 KB as overlap for patterns spanning read chunks
+                    carry = window[-2048:]
+            if port and managed.running and await _port_open_async(port):
                 if port_seen:
                     return f"port {port} is accepting connections"
                 port_seen = True
@@ -452,6 +461,21 @@ class ProcessManager:
     async def _stop_quietly(self, process_id: str) -> None:
         with contextlib.suppress(Exception):
             await self.stop(process_id, grace_s=2.0)
+
+
+async def _port_open_async(port: int) -> bool:
+    for host in ("127.0.0.1", "::1"):
+        try:
+            _, writer = await asyncio.wait_for(asyncio.open_connection(host, port), timeout=0.2)
+            writer.close()
+            with contextlib.suppress(Exception):
+                await writer.wait_closed()
+            return True
+        except OSError:
+            continue
+        except TimeoutError:
+            continue
+    return False
 
 
 def _port_open(port: int) -> bool:

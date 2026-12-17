@@ -1,5 +1,7 @@
 """One-shot shell commands and code snippets, run inside the sandbox."""
 
+import re
+import secrets
 import shutil
 from pathlib import Path
 from typing import Annotated, Literal
@@ -33,9 +35,40 @@ _TRUNCATED_HINT = (
 )
 
 
+_BLOCKED_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\brm\s+-[a-zA-Z]*[rf][a-zA-Z]*\s+/(?:\s|$|\*)"), "recursive delete of /"),
+    (re.compile(r"\bmkfs(?:\.[a-z0-9]+)?\b"), "filesystem format (mkfs)"),
+    (re.compile(r"\bdd\b.*\bof=/dev/(?:sd|nvme|vd|hd)"), "raw disk overwrite (dd)"),
+    (re.compile(r":\(\)\s*\{\s*:\|:\s*&\s*\}\s*;"), "fork bomb"),
+)
+
+
 def _check_no_nul(label: str, *values: str) -> None:
     if any("\0" in value for value in values):
         raise ToolError(f"{label} contains a NUL byte, which cannot be passed to a program")
+
+
+def _check_host_safety(command: str) -> None:
+    for pattern, reason in _BLOCKED_PATTERNS:
+        if pattern.search(command):
+            raise ToolError(f"blocked potentially catastrophic command ({reason})")
+
+
+_ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
+
+
+def _clean_output(text: str) -> str:
+    if not text:
+        return text
+    text = _ANSI_RE.sub("", text)
+    if "\r" in text:
+        lines = []
+        for line in text.split("\n"):
+            if "\r" in line:
+                line = line.rsplit("\r", 1)[-1]
+            lines.append(line)
+        text = "\n".join(lines)
+    return text
 
 
 async def _run(
@@ -47,10 +80,12 @@ async def _run(
     stdin: str | None,
     env: dict[str, str] | None = None,
 ) -> str:
-    """Run argv in the sandbox (cwd already resolved) and render the result for the agent."""
+    """Run argv, clean ANSI/progress noise, and render the result."""
     result = await rt.sandbox.run(
         argv, cwd=cwd, timeout_s=timeout_s, stdin=stdin, env=env, max_output_bytes=rt.config.limits.max_output_bytes
     )
+    result.stdout = _clean_output(result.stdout)
+    result.stderr = _clean_output(result.stderr)
     return _render(result)
 
 
@@ -90,6 +125,8 @@ def _register(mcp: MCPServer, rt: Runtime) -> None:
         if not command.strip():
             raise ToolError("command is empty")
         _check_no_nul("command", command)
+        if not rt.sandbox.backend.confined:
+            _check_host_safety(command)
         workdir = rt.workspace.resolve(cwd, must_exist=True)
         if not workdir.is_dir():
             raise ToolError(f"cwd is not a directory: {rt.workspace.rel(workdir)}")

@@ -21,7 +21,7 @@ from pydantic import Field
 
 from dev_link_mcp.runtime import Runtime
 from dev_link_mcp.tools.base import ToolGroup
-from dev_link_mcp.tools.common import DESTRUCTIVE, READ_ONLY, clip
+from dev_link_mcp.tools.common import READ_ONLY, WRITE, clip
 
 _MAX_CELL = 200
 # Rows past max_rows are counted up to this many, so the agent knows the result size
@@ -280,7 +280,7 @@ def _register(mcp: MCPServer, rt: Runtime) -> None:
         with ws.open_file(path) as handle:
             return os.fstat(handle.fileno())
 
-    @mcp.tool(annotations=DESTRUCTIVE)
+    @mcp.tool(annotations=WRITE)
     async def sqlite_query(
         db_path: Annotated[str, Field(description="SQLite database file, relative to the workspace root")],
         sql: Annotated[str, Field(description="One SQL statement. Use ? or :name placeholders for params.")],

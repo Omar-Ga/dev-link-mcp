@@ -4,13 +4,20 @@ from __future__ import annotations
 
 import mcp.types as types
 
-READ_ONLY = types.ToolAnnotations(read_only_hint=True, destructive_hint=False, open_world_hint=False)
+READ_ONLY = types.ToolAnnotations(
+    read_only_hint=True, destructive_hint=False, idempotent_hint=True, open_world_hint=False
+)
 # Changes workspace files but only adds or edits; nothing is lost without a trace.
 WRITE = types.ToolAnnotations(read_only_hint=False, destructive_hint=False, open_world_hint=False)
+WRITE_IDEMPOTENT = types.ToolAnnotations(
+    read_only_hint=False, destructive_hint=False, idempotent_hint=True, open_world_hint=False
+)
 # Can delete or overwrite data, or run arbitrary code.
 DESTRUCTIVE = types.ToolAnnotations(read_only_hint=False, destructive_hint=True, open_world_hint=False)
 # Talks to the network or services outside the workspace.
-OPEN_WORLD_READ = types.ToolAnnotations(read_only_hint=True, destructive_hint=False, open_world_hint=True)
+OPEN_WORLD_READ = types.ToolAnnotations(
+    read_only_hint=True, destructive_hint=False, idempotent_hint=True, open_world_hint=True
+)
 OPEN_WORLD = types.ToolAnnotations(read_only_hint=False, destructive_hint=True, open_world_hint=True)
 
 

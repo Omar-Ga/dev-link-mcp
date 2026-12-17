@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import ast
 import asyncio
 import base64
 import contextlib
 import difflib
 import errno
+import io
 import mimetypes
 import os
+import re
 import shlex
 import shutil
 import stat
@@ -52,6 +55,10 @@ _MAX_LINE_CHARS = 2000
 _READ_CHUNK = 65536
 _SNIFF_BYTES = 8192
 _MAX_DIFF_CHARS = 20_000
+_FULL_LINECOUNT_MAX_BYTES = 1_048_576
+_IMAGE_COMPRESS_THRESHOLD = 500_000
+_IMAGE_MAX_DIM = 1440
+_RANGE_RE = re.compile(r"^(.+?):(\d+)(?:-(\d+))?$")
 # Generated, vendored or cached trees that drown out the source in a tree listing.
 _TREE_SKIP = frozenset(
     {
@@ -121,11 +128,13 @@ def _human(size: int) -> str:
     return f"{size}B"
 
 
-def _numbered_lines(f: BinaryIO, offset: int, limit: int, budget: int) -> tuple[list[str], int, int, bool]:
+def _numbered_lines(
+    f: BinaryIO, offset: int, limit: int, budget: int, *, file_size: int = 0
+) -> tuple[list[str], int, int, bool, bool]:
     """Read lines [offset, offset+limit) of an open text file in `cat -n` style.
 
-    Returns (formatted lines, last line shown, total line count, budget_hit). Stops adding
-    lines once their size would pass `budget` characters, but still counts the whole file.
+    Returns (formatted lines, last line shown, lines counted, budget_hit, partial_count).
+    Stops early on large files (>1 MiB) once the requested slice or budget is satisfied.
     """
     out: list[str] = []
     used = 0
@@ -133,6 +142,8 @@ def _numbered_lines(f: BinaryIO, offset: int, limit: int, budget: int) -> tuple[
     last = offset - 1
     budget_hit = False
     in_long_line = False
+    partial = False
+    stop_early = file_size > _FULL_LINECOUNT_MAX_BYTES
     for piece in iter(lambda: f.readline(_READ_CHUNK), b""):
         if in_long_line:
             in_long_line = not piece.endswith(b"\n")
@@ -140,7 +151,12 @@ def _numbered_lines(f: BinaryIO, offset: int, limit: int, budget: int) -> tuple[
         total += 1
         # A short piece without a newline is the last line of the file, not a cut one.
         in_long_line = len(piece) == _READ_CHUNK and not piece.endswith(b"\n")
-        if total < offset or total >= offset + limit or budget_hit:
+        if total < offset:
+            continue
+        if total >= offset + limit or budget_hit:
+            if stop_early:
+                partial = True
+                break
             continue
         line = piece.decode("utf-8", errors="replace").removesuffix("\n").removesuffix("\r")
         if len(line) > _MAX_LINE_CHARS or in_long_line:
@@ -148,34 +164,72 @@ def _numbered_lines(f: BinaryIO, offset: int, limit: int, budget: int) -> tuple[
         entry = f"{total:>6}\t{line}"
         if out and used + len(entry) + 1 > budget:
             budget_hit = True
+            if stop_early:
+                partial = True
+                break
             continue
         out.append(entry)
         used += len(entry) + 1
         last = total
-    return out, last, total, budget_hit
+    return out, last, total, budget_hit, partial
 
 
-def _render_text(rel: str, f: BinaryIO, offset: int, limit: int, budget: int) -> str:
+def _render_text(rel: str, f: BinaryIO, offset: int, limit: int, budget: int, *, file_size: int = 0) -> str:
     """Numbered view of an open text file with a header and continuation hints."""
-    lines, last, total, budget_hit = _numbered_lines(f, offset, limit, budget)
+    lines, last, total, budget_hit, partial = _numbered_lines(f, offset, limit, budget, file_size=file_size)
     if total == 0:
         return f"{rel}: (empty file)"
     if offset > total:
         raise ToolError(f"offset {offset} is past the end of {rel} ({total} lines)")
-    parts = [f"{rel}: lines {offset}-{last} of {total}", *lines]
+    total_label = f"{total}+ ({_human(file_size)})" if partial else str(total)
+    parts = [f"{rel}: lines {offset}-{last} of {total_label}", *lines]
     if budget_hit:
         parts.append(f"(output size limit reached; continue with offset={last + 1})")
-    elif last < total:
-        parts.append(f"({total - last} more lines; continue with offset={last + 1})")
+    elif partial or last < total:
+        rem = f"{total - last} more lines" if not partial else "more lines"
+        parts.append(f"({rem}; continue with offset={last + 1})")
     return "\n".join(parts)
 
 
-def _read_text(f: BinaryIO, rel: str) -> str:
-    """Whole open file as UTF-8 with line endings preserved. Raises ToolError for binary files."""
+def _read_text(f: BinaryIO, rel: str, max_bytes: int) -> str:
+    """Whole open file as UTF-8 with line endings preserved. Raises ToolError for binary or oversized files."""
+    size = os.fstat(f.fileno()).st_size
+    if size > max_bytes:
+        raise ToolError(f"{rel} is {_human(size)}, over the {_human(max_bytes)} read limit")
+    data = read_at_most(f, max_bytes)
+    if data is None:
+        raise ToolError(f"{rel} is over the {_human(max_bytes)} read limit")
     try:
-        return f.read().decode("utf-8")
+        return data.decode("utf-8")
     except UnicodeDecodeError as exc:
         raise ToolError(f"{rel} is not UTF-8 text; it cannot be edited as text") from exc
+
+
+def _maybe_compress_image(data: bytes, mime: str) -> tuple[bytes, str]:
+    """Downscale/compress large images if Pillow is available."""
+    if len(data) <= _IMAGE_COMPRESS_THRESHOLD or mime == "image/gif":
+        return data, mime
+    try:
+        from PIL import Image  # type: ignore[import-not-found]
+    except ImportError:
+        return data, mime
+    try:
+        with Image.open(io.BytesIO(data)) as img:
+            if max(img.size) > _IMAGE_MAX_DIM:
+                img.thumbnail((_IMAGE_MAX_DIM, _IMAGE_MAX_DIM))
+            buf = io.BytesIO()
+            if img.mode in ("RGBA", "LA", "P"):
+                img.save(buf, format="WEBP", quality=82)
+                out_mime = "image/webp"
+            else:
+                img.convert("RGB").save(buf, format="JPEG", quality=82, optimize=True)
+                out_mime = "image/jpeg"
+            compressed = buf.getvalue()
+            if len(compressed) < len(data):
+                return compressed, out_mime
+    except Exception:
+        pass
+    return data, mime
 
 
 # Flags for opening directories and files below an already pinned directory descriptor.
@@ -233,11 +287,33 @@ def _diff(rel: str, before: str, after: str) -> str:
     return clip(text.rstrip("\n"), _MAX_DIFF_CHARS) or "(no changes)"
 
 
-def _replace(content: str, old: str, new: str, replace_all: bool, label: str) -> tuple[str, int]:
-    """Apply one exact-match replacement. Returns (new content, replacements made).
+def _closest_match_hint(content: str, old: str) -> str:
+    """Find the most similar block in `content` to `old` so the agent can fix whitespace/typos in 1 turn."""
+    c_lines = content.splitlines()
+    o_lines = old.splitlines()
+    if not c_lines or not o_lines:
+        return ""
+    win = max(1, len(o_lines))
+    best_ratio = 0.0
+    best_start = 0
+    step = 1 if len(c_lines) <= 2000 else max(1, win // 2)
+    old_joined = "\n".join(line.strip() for line in o_lines)
+    for i in range(0, max(1, len(c_lines) - win + 1), step):
+        cand_joined = "\n".join(line.strip() for line in c_lines[i : i + win])
+        ratio = difflib.SequenceMatcher(None, old_joined, cand_joined).quick_ratio()
+        if ratio > best_ratio:
+            best_ratio = ratio
+            best_start = i
+    if best_ratio < 0.45:
+        return ""
+    lo = max(0, best_start - 1)
+    hi = min(len(c_lines), best_start + win + 1)
+    snippet = "\n".join(f"{idx + 1:>6}\t{c_lines[idx][:200]}" for idx in range(lo, hi))
+    return f"\nClosest match (L{lo + 1}-{hi}, similarity {best_ratio:.0%}):\n{snippet}"
 
-    Falls back to CRLF line endings when the file uses them and `old` was written with LF.
-    """
+
+def _replace(content: str, old: str, new: str, replace_all: bool, label: str) -> tuple[str, int]:
+    """Apply one replacement with exact match first, then unique whitespace-tolerant fallback."""
     if not old:
         raise ToolError(f"{label}: old_string is empty; use write_file to create or replace a whole file")
     if old == new:
@@ -246,17 +322,79 @@ def _replace(content: str, old: str, new: str, replace_all: bool, label: str) ->
     if count == 0 and "\n" in old and "\r\n" in content and "\r\n" not in old:
         old, new = old.replace("\n", "\r\n"), new.replace("\r\n", "\n").replace("\n", "\r\n")
         count = content.count(old)
-    if count == 0:
-        raise ToolError(
-            f"{label}: old_string not found. Re-read the file and copy the text exactly, "
-            "including whitespace and indentation."
+    if count == 1 or (count > 1 and replace_all):
+        return (content.replace(old, new) if replace_all else content.replace(old, new, 1)), (
+            count if replace_all else 1
         )
     if count > 1 and not replace_all:
         raise ToolError(
             f"{label}: old_string matches {count} places. Add surrounding lines to make it unique, "
             "or set replace_all=true."
         )
-    return content.replace(old, new) if replace_all else content.replace(old, new, 1), count if replace_all else 1
+
+    # Whitespace-tolerant fallback (only when unique)
+    if "\n" in old:
+        eol = "\r\n" if "\r\n" in content else "\n"
+        c_lines = content.splitlines(keepends=True)
+        o_lines = old.splitlines()
+        n = len(o_lines)
+        for mode in ("rstrip", "strip"):
+            norm_old = [ln.rstrip() if mode == "rstrip" else ln.strip() for ln in o_lines]
+            hits: list[int] = []
+            for i in range(len(c_lines) - n + 1):
+                window = c_lines[i : i + n]
+                norm_win = [
+                    ln.rstrip("\r\n").rstrip() if mode == "rstrip" else ln.rstrip("\r\n").strip()
+                    for ln in window
+                ]
+                if norm_win == norm_old:
+                    hits.append(i)
+            if len(hits) == 1:
+                idx = hits[0]
+                matched_block = "".join(c_lines[idx : idx + n])
+                trailing = eol if matched_block.endswith(("\n", "\r\n")) and not new.endswith(("\n", "\r\n")) else ""
+                replacement_text = new + trailing
+                return content.replace(matched_block, replacement_text, 1), 1
+
+    hint = _closest_match_hint(content, old)
+    raise ToolError(
+        f"{label}: old_string not found. Re-read the file and copy the text exactly, "
+        f"including whitespace and indentation.{hint}"
+    )
+
+
+def _compact_summary(rel: str, before: str, after: str, total: int) -> str:
+    b_lines = before.splitlines()
+    a_lines = after.splitlines()
+    sm = difflib.SequenceMatcher(None, b_lines, a_lines)
+    added = 0
+    removed = 0
+    spans: list[str] = []
+    for tag, i1, i2, j1, j2 in sm.get_opcodes():
+        if tag == "equal":
+            continue
+        if tag in ("replace", "delete"):
+            removed += i2 - i1
+        if tag in ("replace", "insert"):
+            added += j2 - j1
+        s = j1 + 1
+        e = max(s, j2)
+        spans.append(f"L{s}" if s == e else f"L{s}-{e}")
+    noun = "replacement" if total == 1 else "replacements"
+    span_str = ", ".join(spans[:6]) + (", ..." if len(spans) > 6 else "")
+    loc = f" ({span_str}, +{added}/-{removed})" if spans else ""
+    return f"edited {rel}: {total} {noun}{loc}"
+
+
+def _check_syntax(rel: str, text: str) -> str:
+    """Quick post-edit syntax check; returns empty string if valid or unsupported."""
+    if rel.endswith(".py"):
+        try:
+            ast.parse(text, filename=rel)
+            return ""
+        except SyntaxError as exc:
+            return f"\n⚠ syntax warning: {exc.msg} at line {exc.lineno}"
+    return ""
 
 
 def _strip_components(path: str, strip: int) -> str | None:
@@ -328,14 +466,14 @@ def _register(mcp: MCPServer, rt: Runtime) -> None:
     # Edits read, change and rewrite a file; without this, parallel calls on one file lose updates.
     write_lock = threading.Lock()
 
-    async def in_thread(fn: Callable[..., T], *args: Any) -> T:
+    async def in_thread(fn: Callable[..., T], *args: Any, **kwargs: Any) -> T:
         """Run blocking file work off the event loop.
 
         OS errors become ToolErrors with the reason and path; the SDK would otherwise hide
         everything but the tool name from the agent.
         """
         try:
-            return await asyncio.to_thread(fn, *args)
+            return await asyncio.to_thread(fn, *args, **kwargs)
         except OSError as exc:
             where = f": {ws.rel(Path(exc.filename))}" if exc.filename else ""
             raise ToolError(f"{exc.strerror or exc}{where}") from exc
@@ -375,7 +513,22 @@ def _register(mcp: MCPServer, rt: Runtime) -> None:
             if _is_binary(_sniff(f)):
                 size = _human(os.fstat(f.fileno()).st_size)
                 raise ToolError(f"{rel} is a binary file ({size}); use file_info to inspect it")
-            return _render_text(rel, f, offset, limit, budget)
+            file_size = os.fstat(f.fileno()).st_size
+            return _render_text(rel, f, offset, limit, budget, file_size=file_size)
+
+    def read_file_sync(path: str, offset: int, limit: int) -> str | types.ImageContent:
+        target, rel = require_file(path)
+        mime = _IMAGE_TYPES.get(target.suffix.lower())
+        if mime:
+            data = read_image(target, rel)
+            data, mime = _maybe_compress_image(data, mime)
+            return types.ImageContent(type="image", data=base64.b64encode(data).decode(), mime_type=mime)
+        with ws.open_file(target) as f:
+            if _is_binary(_sniff(f)):
+                size = _human(os.fstat(f.fileno()).st_size)
+                raise ToolError(f"{rel} is a binary file ({size}); use file_info to inspect it")
+            file_size = os.fstat(f.fileno()).st_size
+            return _render_text(rel, f, offset, limit, limits.max_output_bytes, file_size=file_size)
 
     def read_image(target: Path, rel: str) -> bytes:
         with ws.open_file(target) as f:
@@ -395,41 +548,54 @@ def _register(mcp: MCPServer, rt: Runtime) -> None:
         stops at the output cap with the offset to continue from; lines over 2000 characters are
         cut. PNG, JPEG, GIF and WebP files up to the read limit are returned as images. Other
         binary files are refused."""
-        target, rel = await in_thread(require_file, path)
-        mime = _IMAGE_TYPES.get(target.suffix.lower())
-        if mime:
-            data = await in_thread(read_image, target, rel)
-            return types.ImageContent(type="image", data=base64.b64encode(data).decode(), mime_type=mime)
-        return await in_thread(read_one, path, offset, limit, limits.max_output_bytes)
+        return await in_thread(read_file_sync, path, offset, limit)
 
     @mcp.tool(annotations=READ_ONLY)
     async def read_many_files(
-        paths: Annotated[list[str], Field(min_length=1, max_length=100)],
+        paths: Annotated[
+            list[str],
+            Field(
+                min_length=1,
+                max_length=100,
+                description="Paths or ranged slices like 'src/app.py:40-110' or 'src/app.py:40'.",
+            ),
+        ],
         limit_per_file: Annotated[int, Field(ge=1, le=100_000, description="Maximum lines per file.")] = 500,
     ) -> str:
-        """Read several text files in one call, each as numbered lines under a `==> path <==` header.
-        A file that cannot be read gets an inline error and the rest are still returned. Files past
-        the output cap and images are skipped; use read_file for them."""
+        """Read several text files (or line ranges like 'path:start-end') in one call.
+        A file that cannot be read gets an inline error and the rest are still returned."""
+
+        def parse_spec(spec: str) -> tuple[str, int, int]:
+            m = _RANGE_RE.match(spec)
+            if m and not (ws.root / spec).exists():
+                p, s_str, e_str = m.group(1), m.group(2), m.group(3)
+                start = max(1, int(s_str))
+                if e_str is not None:
+                    end = max(start, int(e_str))
+                    return p, start, end - start + 1
+                return p, start, limit_per_file
+            return spec, 1, limit_per_file
 
         def run() -> str:
             budget = limits.max_output_bytes
             sections: list[str] = []
-            for path in paths:
+            for spec in paths:
                 if budget <= 0:
-                    sections.append(f"==> {path} <==\n(skipped: output size limit reached; read it separately)")
+                    sections.append(f"==> {spec} <==\n(skipped: output size limit reached; read it separately)")
                     continue
+                path, off, lim = parse_spec(spec)
                 try:
                     target, _ = require_file(path)
                     if target.suffix.lower() in _IMAGE_TYPES:
                         body = "(image file; use read_file to view it)"
                     else:
-                        body = read_one(path, 1, limit_per_file, budget)
+                        body = read_one(path, off, lim, budget)
                 except ToolError as exc:
                     body = f"error: {exc}"
                 except OSError as exc:
                     body = f"error: {exc.strerror or exc}"
                 budget -= len(body)
-                sections.append(f"==> {path} <==\n{body}")
+                sections.append(f"==> {spec} <==\n{body}")
             return "\n\n".join(sections)
 
         return await in_thread(run)
@@ -460,11 +626,11 @@ def _register(mcp: MCPServer, rt: Runtime) -> None:
 
         return await in_thread(run)
 
-    def edit(path: str, edits: list[EditSpec]) -> str:
+    def edit(path: str, edits: list[EditSpec], *, show_diff: bool = False) -> str:
         target, rel = require_file(path)
         with write_lock:
             with ws.open_file(target) as f:
-                before = _read_text(f, rel)
+                before = _read_text(f, rel, limits.max_read_bytes)
             after = before
             total = 0
             for index, spec in enumerate(edits, 1):
@@ -472,21 +638,36 @@ def _register(mcp: MCPServer, rt: Runtime) -> None:
                 after, count = _replace(after, spec.old_string, spec.new_string, spec.replace_all, label)
                 total += count
             ws.write_file(target, after.encode("utf-8"))
-        noun = "replacement" if total == 1 else "replacements"
-        return f"edited {rel}: {total} {noun}\n{_diff(rel, before, after)}"
+        summary = _compact_summary(rel, before, after, total)
+        syntax_warn = _check_syntax(rel, after)
+        if show_diff:
+            return f"{summary}{syntax_warn}\n{_diff(rel, before, after)}"
+        return f"{summary}{syntax_warn}"
 
     @mcp.tool(annotations=WRITE)
     async def edit_file(
         path: Annotated[str, Field(description="Relative to the workspace root.")],
-        old_string: Annotated[str, Field(description="Exact text to replace, including whitespace and indentation.")],
-        new_string: Annotated[str, Field(description="Replacement text.")],
+        old_string: Annotated[str | None, Field(description="Exact text to replace (for single edit).")] = None,
+        new_string: Annotated[str | None, Field(description="Replacement text (for single edit).")] = None,
         replace_all: Annotated[bool, Field(description="Replace every occurrence.")] = False,
+        edits: Annotated[
+            list[EditSpec] | None,
+            Field(description="Optional list of edits applied atomically in order (instead of old_string/new_string)."),
+        ] = None,
+        show_diff: Annotated[
+            bool | None, Field(description="Include unified diff in output (defaults to compact when compact_output=true).")
+        ] = None,
     ) -> str:
-        """Replace an exact string in a file and return a unified diff. Fails when the text is not
-        found, or matches more than once and replace_all is false."""
-        return await in_thread(
-            edit, path, [EditSpec(old_string=old_string, new_string=new_string, replace_all=replace_all)]
-        )
+        """Edit a file with exact or atomic multi-edit replacements (with unique whitespace fallback
+        and closest-match hint on error). Returns a compact summary when compact_output is enabled."""
+        if edits:
+            specs = edits
+        elif old_string is not None and new_string is not None:
+            specs = [EditSpec(old_string=old_string, new_string=new_string, replace_all=replace_all)]
+        else:
+            raise ToolError("provide either (old_string, new_string) or edits")
+        include_diff = (not rt.config.tools.compact_output) if show_diff is None else show_diff
+        return await in_thread(edit, path, specs, show_diff=include_diff)
 
     @mcp.tool(annotations=WRITE)
     async def multi_edit(
@@ -496,8 +677,8 @@ def _register(mcp: MCPServer, rt: Runtime) -> None:
         ],
     ) -> str:
         """Apply several exact-string edits to one file, all or nothing: if any edit fails, the file
-        is left unchanged and the error names the edit. Returns a unified diff of the result."""
-        return await in_thread(edit, path, edits)
+        is left unchanged and the error names the edit."""
+        return await in_thread(edit, path, edits, show_diff=True)
 
     def stage(changes: list[FileChange]) -> tuple[dict[Path, bytes | None], list[str]]:
         """Work out the new bytes of every path the changes touch (None deletes it), writing nothing.
@@ -519,7 +700,7 @@ def _register(mcp: MCPServer, rt: Runtime) -> None:
             if not target.is_file():
                 raise ToolError(f"{rel} is not a regular file")
             with ws.open_file(target) as f:
-                return _read_text(f, rel)
+                return _read_text(f, rel, limits.max_read_bytes)
 
         def resolve(path: str) -> tuple[Path, str]:
             target = ws.resolve(path)
@@ -799,7 +980,7 @@ def _register(mcp: MCPServer, rt: Runtime) -> None:
                     extra["mime_type"] = mimetypes.guess_type(target.name)[0]
                     extra["binary"] = _is_binary(_sniff(f))
                     if not extra["binary"] and st.st_size <= limits.max_read_bytes:
-                        _, _, extra["lines"], _ = _numbered_lines(f, 1, 1, 0)
+                        _, _, extra["lines"], _, _ = _numbered_lines(f, 1, 1, 0)
             else:
                 with ws.dir_fd(target.parent) as parent:
                     st = os.stat(target.name, dir_fd=parent, follow_symlinks=False)

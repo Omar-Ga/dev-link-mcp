@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import logging
 from typing import Any
 
 import mcp.types as types
 from mcp.server.context import CallNext, HandlerResult, ServerRequestContext
 
 from dev_link_mcp.audit import AuditStore
+
+log = logging.getLogger(__name__)
 
 _CLIENT_INFO_META = "io.modelcontextprotocol/clientInfo"
 # Handshake requests: `initialize` on 2025-era protocols, `server/discover` on 2026-07-28+.
@@ -87,24 +91,59 @@ class AuditMiddleware:
                 if len(self._clients) > _MAX_CLIENTS:
                     del self._clients[next(iter(self._clients))]
             params.pop("_meta", None)
-            self.audit.record(
-                "session", ctx.method, params, session=session, client=client, result=f"protocol {ctx.protocol_version}"
-            )
+            try:
+                await asyncio.to_thread(
+                    self.audit.record,
+                    "session",
+                    ctx.method,
+                    params,
+                    session=session,
+                    client=client,
+                    result=f"protocol {ctx.protocol_version}",
+                )
+            except Exception as exc:  # noqa: BLE001
+                log.warning("audit record failed for %s: %s", ctx.method, exc)
             return result
         if ctx.method != "tools/call":
             return await call_next(ctx)
 
         call = ctx.params or {}
+        tool_name = str(call.get("name", "?"))
         session, client = self._identify(ctx)
-        event_id = self.audit.start(
-            "tool", str(call.get("name", "?")), call.get("arguments") or {}, session=session, client=client
-        )
+        event_id = 0
+        try:
+            event_id = await asyncio.to_thread(
+                self.audit.start,
+                "tool",
+                tool_name,
+                call.get("arguments") or {},
+                session=session,
+                client=client,
+            )
+        except Exception as exc:  # noqa: BLE001
+            log.warning("audit start failed for %s: %s", tool_name, exc)
         try:
             result = await call_next(ctx)
         except BaseException as exc:
             # BaseException so client cancellations are recorded too; it is re-raised unchanged.
-            self.audit.finish(event_id, ok=False, error=f"{type(exc).__name__}: {exc}")
+            if event_id:
+                try:
+                    await asyncio.to_thread(
+                        self.audit.finish, event_id, ok=False, error=f"{type(exc).__name__}: {exc}"
+                    )
+                except Exception as audit_exc:  # noqa: BLE001
+                    log.warning("audit finish failed for %s: %s", tool_name, audit_exc)
             raise
-        is_error, text = result_text(result)
-        self.audit.finish(event_id, ok=not is_error, result=text, error=text[:2000] if is_error else None)
+        if event_id:
+            is_error, text = result_text(result)
+            try:
+                await asyncio.to_thread(
+                    self.audit.finish,
+                    event_id,
+                    ok=not is_error,
+                    result=text,
+                    error=text[:2000] if is_error else None,
+                )
+            except Exception as audit_exc:  # noqa: BLE001
+                log.warning("audit finish failed for %s: %s", tool_name, audit_exc)
         return result

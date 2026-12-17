@@ -66,7 +66,7 @@ BUILTINS: tuple[Builtin, ...] = (
         "dev_link_mcp.tools.browser:BrowserGroup",
         ("playwright",),
         (
-            "browser_click", "browser_close", "browser_console", "browser_eval", "browser_list_pages",
+            "browser_act", "browser_click", "browser_close", "browser_console", "browser_eval", "browser_list_pages",
             "browser_navigate", "browser_network", "browser_open", "browser_press", "browser_screenshot",
             "browser_select", "browser_set_viewport", "browser_snapshot", "browser_type", "browser_wait",
         ),
@@ -223,7 +223,10 @@ async def register_groups(mcp: MCPServer, rt: Runtime) -> Toolset:
             toolset.tools[name] = sorted(await _tool_names(mcp) - before)
         await _remove_disabled_tools(mcp, rt, toolset)
         try:
-            trim_tool_schemas(mcp)
+            if rt.config.tools.compact_output:
+                trim_tool_schemas(mcp, strip_untyped_dict=True)
+            else:
+                trim_tool_schemas(mcp)
         except (AttributeError, TypeError, KeyError) as exc:
             # The trim only saves tokens and reads SDK internals; an mcp release that changes them
             # must not stop the server.
@@ -241,13 +244,18 @@ async def register_groups(mcp: MCPServer, rt: Runtime) -> Toolset:
 
 # The output schema the SDK generates for a tool that returns a plain str, once titles are gone.
 _WRAPPED_STR_SCHEMA = {"properties": {"result": {"type": "string"}}, "required": ["result"], "type": "object"}
+# Untyped dict[str, Any] output schemas add zero value and cause mcp to serialize results twice.
+_UNTYPED_DICT_SCHEMAS = (
+    {"additionalProperties": True, "type": "object"},
+    {"type": "object"},
+)
 # Keywords whose value is a mapping of names (not schema keywords) to subschemas.
 _NAMED_SUBSCHEMAS = frozenset({"properties", "patternProperties", "$defs", "definitions", "dependentSchemas"})
 # Keywords whose value is instance data, where a "title" key belongs to the data.
 _DATA_KEYWORDS = frozenset({"default", "const", "enum", "examples"})
 
 
-def trim_tool_schemas(mcp: MCPServer) -> None:
+def trim_tool_schemas(mcp: MCPServer, *, strip_untyped_dict: bool = False) -> None:
     """Shrink every registered tool's published schemas; tool names, arguments and results are unchanged.
 
     Drops the "title" strings pydantic puts on schema nodes ("Paths", "write_fileOutput"), which
@@ -276,7 +284,9 @@ def trim_tool_schemas(mcp: MCPServer) -> None:
         if before[0] is not None:
             schema = _strip_titles(before[0])
             # (None, None, False) is the state the SDK builds for `structured_output=False`.
-            after = (None, None, False) if before[2] and schema == _WRAPPED_STR_SCHEMA else (schema, *before[1:])
+            drop_wrapped = before[2] and schema == _WRAPPED_STR_SCHEMA
+            drop_untyped_dict = strip_untyped_dict and schema in _UNTYPED_DICT_SCHEMAS
+            after = (None, None, False) if (drop_wrapped or drop_untyped_dict) else (schema, *before[1:])
         tool.parameters = parameters
         tool.description = inspect.cleandoc(tool.description)
         metadata.output_schema, metadata.output_model, metadata.wrap_output = after

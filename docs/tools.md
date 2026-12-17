@@ -10,7 +10,7 @@ Turn a group off with `tools.disabled` (or `--disable GROUP`), turn on an opt-in
 [configuration.md](configuration.md#tool-groups). `dev-link tools` lists the tools a given
 configuration publishes.
 
-78 tools in 13 groups.
+79 tools in 13 groups.
 
 | Group | On by default | Needs extra | Tools |
 | --- | --- | --- | --- |
@@ -26,7 +26,7 @@ configuration publishes.
 | [`checkpoints`](#checkpoints) | yes | - | 4 |
 | [`tasks`](#tasks) | yes | - | 7 |
 | [`docker`](#docker) | no | - | 9 |
-| [`browser`](#browser) | yes | `browser` | 15 |
+| [`browser`](#browser) | yes | `browser` | 16 |
 
 ## system
 
@@ -43,8 +43,8 @@ Returns structured output (`structuredContent`) as well as text.
 
 ### `workspace_info`
 
-Describe the environment: workspace root, sandbox mode and network access, limits, and
-installed toolchains with versions. Call this first in a new session.
+Describe the environment: workspace root, git status, project structure, sandbox/limits,
+and installed toolchains (cached). Call this first in a new session.
 
 No parameters.
 
@@ -101,15 +101,25 @@ Returns text only.
 
 ### `edit_file`
 
-Replace an exact string in a file and return a unified diff. Fails when the text is not
-found, or matches more than once and replace_all is false.
+Edit a file with exact or atomic multi-edit replacements (with unique whitespace fallback
+and closest-match hint on error). Returns a compact summary when compact_output is enabled.
 
 | Parameter | Type | Required | Default | Description |
 | --- | --- | --- | --- | --- |
 | `path` | string | yes | - | Relative to the workspace root. |
-| `old_string` | string | yes | - | Exact text to replace, including whitespace and indentation. |
-| `new_string` | string | yes | - | Replacement text. |
+| `old_string` | string or null | no | `null` | Exact text to replace (for single edit). |
+| `new_string` | string or null | no | `null` | Replacement text (for single edit). |
 | `replace_all` | boolean | no | `false` | Replace every occurrence. |
+| `edits` | list of `EditSpec` or null | no | `null` | Optional list of edits applied atomically in order (instead of old_string/new_string). |
+| `show_diff` | boolean or null | no | `null` | Include unified diff in output (defaults to compact when compact_output=true). |
+
+`EditSpec` fields:
+
+| Parameter | Type | Required | Default | Description |
+| --- | --- | --- | --- | --- |
+| `old_string` | string | yes | - | Exact text to find, including whitespace and indentation. |
+| `new_string` | string | yes | - | Replacement text. |
+| `replace_all` | boolean | no | `false` | Replace every occurrence instead of requiring exactly one. |
 
 Returns text only.
 
@@ -164,7 +174,7 @@ Returns text only.
 ### `multi_edit`
 
 Apply several exact-string edits to one file, all or nothing: if any edit fails, the file
-is left unchanged and the error names the edit. Returns a unified diff of the result.
+is left unchanged and the error names the edit.
 
 | Parameter | Type | Required | Default | Description |
 | --- | --- | --- | --- | --- |
@@ -198,13 +208,12 @@ Returns text only.
 
 ### `read_many_files`
 
-Read several text files in one call, each as numbered lines under a `==> path <==` header.
-A file that cannot be read gets an inline error and the rest are still returned. Files past
-the output cap and images are skipped; use read_file for them.
+Read several text files (or line ranges like 'path:start-end') in one call.
+A file that cannot be read gets an inline error and the rest are still returned.
 
 | Parameter | Type | Required | Default | Description |
 | --- | --- | --- | --- | --- |
-| `paths` | list of string (1 or more items, up to 100 items) | yes | - |  |
+| `paths` | list of string (1 or more items, up to 100 items) | yes | - | Paths or ranged slices like 'src/app.py:40-110' or 'src/app.py:40'. |
 | `limit_per_file` | integer (>= 1, <= 100000) | no | `500` | Maximum lines per file. |
 
 Returns text only.
@@ -434,6 +443,7 @@ tree-sitter, which covers most languages; the reply says when a file's language 
 | Parameter | Type | Required | Default | Description |
 | --- | --- | --- | --- | --- |
 | `path` | string | yes | - | Source file, relative to the workspace root |
+| `signatures` | boolean | no | `false` | Include declaration first-line signature previews. |
 
 Returns text only.
 
@@ -961,6 +971,31 @@ Returns text only.
 
 Headless Chromium driven through Playwright for frontend work. On by default. Needs the `browser` extra: `pip install 'dev-link-mcp[browser]'`.
 
+### `browser_act`
+
+Execute a batch of browser actions (click, type, select, press, wait, navigate, snapshot,
+screenshot) in one call. Stops on first error with step index and current URL.
+
+| Parameter | Type | Required | Default | Description |
+| --- | --- | --- | --- | --- |
+| `page_id` | string | yes | - | Page id returned by browser_open (e.g. 'p1'). |
+| `steps` | list of `BrowserStep` (1 or more items, up to 20 items) | yes | - | Steps to run in order. |
+
+`BrowserStep` fields:
+
+| Parameter | Type | Required | Default | Description |
+| --- | --- | --- | --- | --- |
+| `action` | one of `click`, `type`, `select`, `press`, `wait`, `navigate`, `snapshot`, `screenshot` | yes | - |  |
+| `selector` | string or null | no | `null` | CSS/Playwright selector or @eN ref from browser_snapshot. |
+| `text` | string or null | no | `null` | Text for 'type' or 'wait'. |
+| `value` | string or null | no | `null` | Option value/label for 'select'. |
+| `key` | string or null | no | `null` | Key/chord for 'press'. |
+| `url` | string or null | no | `null` | URL for 'navigate'. |
+| `submit` | boolean | no | `false` | Press Enter after 'type'. |
+| `timeout_s` | number (> 0) or null | no | `null` |  |
+
+Returns text only.
+
 ### `browser_click`
 
 Click the first element matching the selector, waiting for it to be visible and enabled.
@@ -1082,8 +1117,7 @@ Returns structured output (`structuredContent`) as well as text.
 
 ### `browser_screenshot`
 
-Take a PNG screenshot of an open page or of a URL. The image is returned inline and saved
-under .dev-link/artifacts (git-ignored); the text part gives the saved workspace-relative path.
+Take a compressed screenshot of an open page or URL. Returned inline and saved under .dev-link/artifacts.
 
 | Parameter | Type | Required | Default | Description |
 | --- | --- | --- | --- | --- |
@@ -1091,9 +1125,12 @@ under .dev-link/artifacts (git-ignored); the text part gives the saved workspace
 | `url` | string or null | no | `null` | Open this URL in a temporary page, capture it, and close it. |
 | `selector` | string or null | no | `null` | Capture only the first element matching this. |
 | `full_page` | boolean | no | `false` | Capture the whole scrollable page, not just the viewport. |
-| `name` | string | no | `"screenshot"` | File name stem for the saved PNG. |
+| `name` | string | no | `"screenshot"` | File name stem for the saved screenshot. |
 | `width` | integer (>= 200, <= 7680) | no | `1280` | Viewport width when url is used. |
 | `height` | integer (>= 200, <= 4320) | no | `800` | Viewport height when url is used. |
+| `format` | one of `jpeg`, `webp`, `png` | no | `"jpeg"` | Image format (default jpeg). |
+| `quality` | integer (>= 10, <= 100) | no | `80` | JPEG/WebP quality (10-100). |
+| `max_width` | integer (>= 200, <= 7680) | no | `1280` | Max width in px (0 keeps native). |
 | `timeout_s` | number (> 0) | no | `15.0` | Seconds to wait before failing; capped at the server maximum. |
 
 Returns text only.
@@ -1126,9 +1163,8 @@ Returns structured output (`structuredContent`) as well as text.
 
 ### `browser_snapshot`
 
-Readable outline of the page for deciding what to do next: title, URL, visible form fields,
-buttons and links each with a selector usable in browser_click/browser_type, then the visible
-text (clipped). Password values are never included.
+ARIA accessibility outline of the page with stable @e1, @e2 refs usable in
+browser_click, browser_type, browser_select, browser_press, browser_wait, and browser_act.
 
 | Parameter | Type | Required | Default | Description |
 | --- | --- | --- | --- | --- |

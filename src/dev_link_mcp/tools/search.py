@@ -20,7 +20,7 @@ from dev_link_mcp import patterns
 from dev_link_mcp.runtime import Runtime
 from dev_link_mcp.sandbox import RunResult
 from dev_link_mcp.tools.base import ToolGroup
-from dev_link_mcp.tools.common import READ_ONLY, WRITE, clip
+from dev_link_mcp.tools.common import DESTRUCTIVE, READ_ONLY, clip
 
 # Long lines (minified JS, data blobs) would flood the agent's context.
 _MAX_LINE_CHARS = 500
@@ -339,7 +339,7 @@ def _register(mcp: MCPServer, rt: Runtime) -> None:
             total += len(data)
         return candidates, index
 
-    @mcp.tool(annotations=WRITE)
+    @mcp.tool(annotations=DESTRUCTIVE)
     async def replace_in_files(
         pattern: Annotated[str, Field(description="Python regex (re module), or literal text when regex=false.")],
         replacement: Annotated[
@@ -369,7 +369,14 @@ def _register(mcp: MCPServer, rt: Runtime) -> None:
             raise ToolError(f"invalid regex {pattern!r}: {exc}; set regex=false for literal text") from exc
 
         args = _filter_flags(["--glob", glob] if glob else [], include_hidden, include_ignored)
-        result = await rg(["--files", "--null", *args, "--", *target(path)])
+        if not regex:
+            # Pre-filter with rg --files-with-matches so we never read/scan non-matching files.
+            pre_flags = [*args, "--files-with-matches", "--fixed-strings", "--null", "--multiline"]
+            if ignore_case:
+                pre_flags.append("--ignore-case")
+            result = await rg([*pre_flags, "--regexp", pattern, "--", *target(path)])
+        else:
+            result = await rg(["--files", "--null", *args, "--", *target(path)])
         files = sorted(p.strip("\n") for p in _split_null(result.stdout))
         warning = _check_rg(result, bool(files))
         if result.truncated:

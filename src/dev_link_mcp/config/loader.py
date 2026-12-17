@@ -158,6 +158,10 @@ def _apply_cli(data: dict[str, Any], sources: dict[str, str], cli: Mapping[str, 
             continue  # validation reports the lower layer's wrong type
         data[section][key] = [*current, *extra]
         sources[dotted] = f"{sources[dotted]} + cli {flag}" if current else f"cli {flag}"
+        if (section, key) == ("tools", "enabled"):
+            disabled = data.get("tools", {}).get("disabled")
+            if isinstance(disabled, list):
+                data["tools"]["disabled"] = [g for g in disabled if g not in extra]
 
 
 def _env_layers(environ: Mapping[str, str]) -> Iterator[tuple[dict[str, Any], str]]:

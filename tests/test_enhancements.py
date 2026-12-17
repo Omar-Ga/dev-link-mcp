@@ -1,0 +1,98 @@
+"""Tests for 11/10 Dev Link enhancements (stateless/compact MCP, confine_files, ranged reads, forgiving edits, caching)."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from conftest import text
+from mcp import Client
+from mcp.server.mcpserver import MCPServer
+
+from dev_link_mcp.config import Config
+from dev_link_mcp.config.models import SandboxConfig, ServerConfig
+from dev_link_mcp.runtime import Runtime
+from dev_link_mcp.tools import register_groups
+
+
+def test_server_config_defaults_stateless_and_json():
+    cfg = ServerConfig()
+    assert cfg.stateless_http is True
+    assert cfg.json_response is True
+
+
+def test_sandbox_confine_files_with_none_backend(tmp_path: Path):
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    outside = tmp_path / "secret.txt"
+    outside.write_text("nope")
+    cfg = Config(workspace=ws, state_dir=tmp_path / "state", sandbox=SandboxConfig(backend="none", confine_files=True)).finalize()
+    rt = Runtime.create(cfg)
+    try:
+        assert rt.workspace.confined is True
+    finally:
+        rt.audit.close()
+
+
+async def test_compact_output_strips_untyped_dict_schema(tmp_path: Path):
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "a.txt").write_text("hello")
+    cfg = Config(workspace=ws, state_dir=tmp_path / "state", sandbox=SandboxConfig(backend="none")).finalize()
+    cfg.tools.compact_output = True
+    rt = Runtime.create(cfg)
+    mcp = MCPServer("test-compact")
+    try:
+        await register_groups(mcp, rt)
+        async with Client(mcp) as client:
+            listed = {t.name: t for t in (await client.list_tools()).tools}
+            res = await client.call_tool("file_info", {"path": "a.txt"})
+        assert listed["file_info"].output_schema is None
+        assert res.structured_content is None
+        assert "a.txt" in text(res)
+    finally:
+        rt.audit.close()
+
+
+async def test_ranged_read_many_files(connect, workspace):
+    (workspace / "a.py").write_text("\n".join(f"line {i}" for i in range(1, 21)) + "\n")
+    (workspace / "b.py").write_text("\n".join(f"row {i}" for i in range(1, 21)) + "\n")
+    async with connect("files") as client:
+        r = await client.call_tool("read_many_files", {"paths": ["a.py:3-5", "b.py:10-12"]})
+    out = text(r)
+    assert "line 3" in out and "line 5" in out and "line 6" not in out
+    assert "row 10" in out and "row 12" in out and "row 9" not in out
+
+
+async def test_edit_file_forgiving_multi_edit_compact_and_syntax_warn(connect, workspace):
+    target = workspace / "mod.py"
+    target.write_text("def greet():\n    x = 1   \n    return x\n")
+    async with connect("files") as client:
+        # Whitespace-tolerant fallback (trailing spaces omitted in old_string)
+        r1 = await client.call_tool(
+            "edit_file",
+            {
+                "path": "mod.py",
+                "edits": [
+                    {"old_string": "    x = 1\n    return x", "new_string": "    x = 2\n    return x"},
+                ],
+            },
+        )
+        assert not r1.is_error
+        assert "edited mod.py: 1 replacement" in text(r1)
+        assert "syntax warning" not in text(r1)
+
+        # Syntax error warning on invalid Python
+        r2 = await client.call_tool(
+            "edit_file",
+            {"path": "mod.py", "old_string": "    return x", "new_string": "    return ("},
+        )
+        assert not r2.is_error
+        assert "syntax warning" in text(r2)
+
+        # Closest-match hint on not found
+        r4 = await client.call_tool(
+            "edit_file",
+            {"path": "mod.py", "old_string": "def greet():\n    x = 999", "new_string": "pass"},
+        )
+        assert r4.is_error
+        assert "Closest match" in text(r4)
