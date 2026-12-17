@@ -231,6 +231,16 @@ class ToolsConfig(Section):
         default=False,
         description="Strip untyped dict output schemas so results are not serialized twice as structuredContent.",
     )
+    auto_diagnostics: bool = Field(
+        default=False,
+        description="Run a fast post-edit syntax, lint, or type check after write_file and edit_file and append any errors to the result.",
+    )
+    diagnostics_timeout_s: float = Field(
+        default=4.0,
+        ge=0.5,
+        le=30.0,
+        description="Timeout in seconds for each post-edit diagnostics check.",
+    )
 
 
 class Config(Section):

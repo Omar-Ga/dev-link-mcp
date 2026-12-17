@@ -96,3 +96,89 @@ async def test_edit_file_forgiving_multi_edit_compact_and_syntax_warn(connect, w
         )
         assert r4.is_error
         assert "Closest match" in text(r4)
+
+
+async def test_auto_diagnostics_catches_errors_and_stays_silent_when_clean(tmp_path: Path):
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    cfg = Config(workspace=ws, state_dir=tmp_path / "state", sandbox=SandboxConfig(backend="none")).finalize()
+    cfg.tools.auto_diagnostics = True
+    rt = Runtime.create(cfg)
+    mcp = MCPServer("test-diag")
+    try:
+        await register_groups(mcp, rt)
+        async with Client(mcp) as client:
+            # JSON error on write_file
+            r_json = await client.call_tool("write_file", {"path": "bad.json", "content": '{"a": }'})
+            assert "⚠ diagnostics (json)" in text(r_json)
+
+            # Clean JSON on edit_file
+            r_json_ok = await client.call_tool(
+                "edit_file", {"path": "bad.json", "old_string": '{"a": }', "new_string": '{"a": 1}'}
+            )
+            assert "⚠ diagnostics" not in text(r_json_ok)
+
+            # TOML error
+            r_toml = await client.call_tool("write_file", {"path": "bad.toml", "content": "[broken\nx = 1"})
+            assert "⚠ diagnostics (toml)" in text(r_toml)
+
+            # YAML error
+            r_yaml = await client.call_tool("write_file", {"path": "bad.yaml", "content": "a: [1, 2\n"})
+            assert "⚠ diagnostics (yaml)" in text(r_yaml)
+
+            # Python syntax error
+            r_py_syn = await client.call_tool("write_file", {"path": "syn.py", "content": "def f(:\n    pass\n"})
+            assert "⚠ diagnostics (python)" in text(r_py_syn)
+
+            # Python ruff F821 undefined name
+            r_py_ruff = await client.call_tool(
+                "write_file", {"path": "undef.py", "content": "def f():\n    return missing_var\n"}
+            )
+            assert "⚠ diagnostics (ruff)" in text(r_py_ruff)
+            assert "F821" in text(r_py_ruff)
+
+            # Clean Python stays silent
+            r_py_ok = await client.call_tool(
+                "edit_file",
+                {"path": "undef.py", "old_string": "return missing_var", "new_string": "return 42"},
+            )
+            assert "⚠ diagnostics" not in text(r_py_ok)
+
+            # Bash syntax error
+            r_sh = await client.call_tool("write_file", {"path": "bad.sh", "content": "if true; then\necho hi\n"})
+            assert "⚠ diagnostics (bash)" in text(r_sh)
+    finally:
+        rt.audit.close()
+
+
+async def test_auto_diagnostics_disabled_by_default(tmp_path: Path):
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    cfg = Config(workspace=ws, state_dir=tmp_path / "state", sandbox=SandboxConfig(backend="none")).finalize()
+    rt = Runtime.create(cfg)
+    mcp = MCPServer("test-diag-off")
+    try:
+        await register_groups(mcp, rt)
+        async with Client(mcp) as client:
+            r_json = await client.call_tool("write_file", {"path": "bad.json", "content": '{"a": }'})
+            assert "⚠ diagnostics" not in text(r_json)
+    finally:
+        rt.audit.close()
+
+
+def test_diagnostics_fail_open_on_timeout_and_missing_binary(tmp_path: Path, monkeypatch):
+    import subprocess
+
+    from dev_link_mcp.tools import diagnostics
+
+    target = tmp_path / "test.sh"
+    target.write_text("echo hi\n")
+
+    def boom(*args, **kwargs):
+        raise subprocess.TimeoutExpired(cmd="bash", timeout=0.1)
+
+    monkeypatch.setattr(subprocess, "run", boom)
+    assert diagnostics.check_file(tmp_path, target, "test.sh", "echo hi\n") == ""
+
+    monkeypatch.setattr(diagnostics.shutil, "which", lambda _name: None)
+    assert diagnostics.check_file(tmp_path, target, "test.sh", "if true; then\n") == ""

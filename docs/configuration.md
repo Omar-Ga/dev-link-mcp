@@ -137,6 +137,8 @@ Which tool groups are registered.
 | `tools.disabled` | list of strings | `[]` | Tool groups to turn off, e.g. `http` or `browser`. |
 | `tools.disabled_tools` | list of strings | `[]` | Single tools to remove, e.g. `run_command`. Names of tools in a group that is turned off or not installed are ignored, so one list works across machines. |
 | `tools.compact_output` | boolean | `false` | Strip untyped dict output schemas so results are not serialized twice as structuredContent. |
+| `tools.auto_diagnostics` | boolean | `false` | Run a fast post-edit syntax, lint, or type check after write_file and edit_file and append any errors to the result. |
+| `tools.diagnostics_timeout_s` | number (0.5 to 30.0) | `4.0` | Timeout in seconds for each post-edit diagnostics check. |
 
 ## Tool groups
 

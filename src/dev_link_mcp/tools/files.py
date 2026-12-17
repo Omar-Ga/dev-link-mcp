@@ -29,6 +29,7 @@ from pydantic import BaseModel, Field
 from dev_link_mcp.runtime import Runtime
 from dev_link_mcp.tools.base import ToolGroup
 from dev_link_mcp.tools.common import DESTRUCTIVE, READ_ONLY, WRITE, clip
+from dev_link_mcp.tools.diagnostics import check_file
 from dev_link_mcp.tools.patches import (
     FileChange,
     apply_hunks,
@@ -622,7 +623,12 @@ def _register(mcp: MCPServer, rt: Runtime) -> None:
                 existed = ws.write_file(target, content.encode("utf-8"))
             size = len(content.encode("utf-8"))
             line_count = content.count("\n") + (1 if content and not content.endswith("\n") else 0)
-            return f"{'overwrote' if existed else 'created'} {rel} ({size} bytes, {line_count} lines)"
+            diag = (
+                check_file(ws.root, target, rel, content, timeout_s=rt.config.tools.diagnostics_timeout_s)
+                if rt.config.tools.auto_diagnostics
+                else ""
+            )
+            return f"{'overwrote' if existed else 'created'} {rel} ({size} bytes, {line_count} lines){diag}"
 
         return await in_thread(run)
 
@@ -639,7 +645,11 @@ def _register(mcp: MCPServer, rt: Runtime) -> None:
                 total += count
             ws.write_file(target, after.encode("utf-8"))
         summary = _compact_summary(rel, before, after, total)
-        syntax_warn = _check_syntax(rel, after)
+        syntax_warn = (
+            check_file(ws.root, target, rel, after, timeout_s=rt.config.tools.diagnostics_timeout_s)
+            if rt.config.tools.auto_diagnostics
+            else _check_syntax(rel, after)
+        )
         if show_diff:
             return f"{summary}{syntax_warn}\n{_diff(rel, before, after)}"
         return f"{summary}{syntax_warn}"

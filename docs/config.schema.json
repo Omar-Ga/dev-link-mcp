@@ -279,6 +279,20 @@
           "description": "Strip untyped dict output schemas so results are not serialized twice as structuredContent.",
           "title": "Compact Output",
           "type": "boolean"
+        },
+        "auto_diagnostics": {
+          "default": false,
+          "description": "Run a fast post-edit syntax, lint, or type check after write_file and edit_file and append any errors to the result.",
+          "title": "Auto Diagnostics",
+          "type": "boolean"
+        },
+        "diagnostics_timeout_s": {
+          "default": 4.0,
+          "description": "Timeout in seconds for each post-edit diagnostics check.",
+          "maximum": 30.0,
+          "minimum": 0.5,
+          "title": "Diagnostics Timeout S",
+          "type": "number"
         }
       },
       "title": "ToolsConfig",
